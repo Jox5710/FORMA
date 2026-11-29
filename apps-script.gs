@@ -18,7 +18,7 @@ const INBOX_DIR = 'FORMA inbox';    // only used for a waiting file too big for 
 // change anything below it, or two different versions will claim to be the
 // same one. Editing code changes nothing until you Deploy again, which is the
 // most common reason a fix appears to do nothing.
-const BUILD = '2026-11-30-inbox';
+const BUILD = '2026-11-30-delete';
 
 // Pasting a fresh copy of this file overwrites the two lines above, so this is
 // worth stating rather than letting Google answer with a raw exception.
@@ -188,6 +188,44 @@ function drain_(sh) {
     if (!left) props_().deleteProperty(INBOX_FILES);
   }
   return moved;
+}
+
+// Delete one client, from the console. Asked for with the access code, like
+// everything else the console does. Removes their row (every row with that
+// submissionId, should a duplicate ever have slipped in), anything of theirs
+// still waiting in the inbox, and moves their photo folder to the Drive trash,
+// where it can still be restored for 30 days. Answers deleted: n so the console
+// can tell a real delete from an older deployment that ignored the request.
+function delete_(id) {
+  if (!id) return { ok: false, error: 'No client id.' };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { ok: false, error: 'Busy saving a client. Try again in a moment.' };
+  try {
+    var removed = 0, folder = '';
+    const waiting = parkedOne_(id);
+    if (waiting) { folder = String(waiting.obj.photosFolder || ''); unpark_(waiting); removed++; }
+
+    const sh = sheet_(), head = head_(sh);
+    const idCol = head.indexOf('submissionId') + 1, fCol = head.indexOf('photosFolder') + 1;
+    const rows = sh.getLastRow();
+    if (idCol && rows >= 2) {
+      const ids = sh.getRange(2, idCol, rows - 1, 1).getValues();
+      for (var i = ids.length - 1; i >= 0; i--) {      // bottom up, so row numbers stay true
+        if (String(ids[i][0]) !== id) continue;
+        if (fCol && !folder) folder = String(sh.getRange(i + 2, fCol).getValue() || '');
+        sh.deleteRow(i + 2);
+        removed++;
+      }
+    }
+    if (!removed) return { ok: false, error: 'Client not found. It may already have been deleted.' };
+
+    var photos = false;
+    const m = folder.match(/folders\/([A-Za-z0-9_-]+)/);
+    if (m) { try { DriveApp.getFolderById(m[1]).setTrashed(true); photos = true; } catch (err) {} }
+    return { ok: true, deleted: removed, photosTrashed: photos };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // Can be run from the editor (or put on a timer) to empty the inbox by hand.
@@ -417,6 +455,8 @@ function get_(p, out) {
     }
   }
 
+  if (p.action === 'delete') return out(delete_(String(p.id || '')));
+
   const sh = sheet_();
 
   // opening the console empties the inbox too
@@ -459,6 +499,7 @@ function get_(p, out) {
     if (have[it.id]) return;
     const o = {};
     Object.keys(it.obj).forEach(function (k) { if (k !== 'parkedAt') o[k] = cell(it.obj[k]); });
+    o._parked = '1';      // the console marks it "waiting"
     clients.push(o);
     extra++;
   });

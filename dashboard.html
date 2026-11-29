@@ -228,6 +228,7 @@
               <a href="{{ sel.waLink }}" target="_blank" rel="noreferrer" style="{{ waBtn }}">WhatsApp</a>
               <button type="button" onClick="{{ copyFile }}" style="{{ ghostBtn }}">{{ copyLabel }}</button>
               <button type="button" onClick="{{ downloadFile }}" style="{{ ghostBtn }}">Download</button>
+              <button type="button" onClick="{{ askDelete }}" style="{{ delBtn }}" title="Delete this client">Delete</button>
             </div>
           </div>
 
@@ -507,6 +508,22 @@
       </div>
     </div>
   </div>
+
+  <!-- Delete confirmation. Built here rather than with confirm(): a browser
+       dialog cannot name the client, explain what goes, or be styled. -->
+  <div class="no-print" style="{{ delOverlay }}" onClick="{{ delBackdrop }}">
+    <div role="alertdialog" aria-modal="true" aria-labelledby="del-title" aria-describedby="del-text" style="{{ delCard }}">
+      <div style="{{ delMark }}">!</div>
+      <h2 id="del-title" style="{{ delTitle }}">Delete this client?</h2>
+      <p dir="auto" style="{{ delName }}">{{ delWho }}</p>
+      <p id="del-text" style="{{ delText }}">Their row is removed from your Google Sheet and their diet and training plans are cleared from this device. Their photos go to your Drive trash, where you can still restore them for 30 days.</p>
+      <p style="{{ delErrStyle }}">{{ delErr }}</p>
+      <div style="{{ delRow }}">
+        <button type="button" ref="{{ delCancelRef }}" onClick="{{ cancelDelete }}" style="{{ delCancelBtn }}">Cancel</button>
+        <button type="button" onClick="{{ confirmDelete }}" style="{{ delGo }}">{{ delGoLabel }}</button>
+      </div>
+    </div>
+  </div>
 </div>
 </x-dc>
 <script type="text/x-dc" data-dc-script data-props="{&quot;$preview&quot;:{&quot;width&quot;:&quot;100%&quot;,&quot;height&quot;:&quot;100%&quot;}}">
@@ -772,7 +789,8 @@ class Component extends DCLogic {
     clients: [], loading: false, error: "", selKey: "", query: "", copied: false,
     connected: false, demo: false, cached: false, limit: PAGE, sort: "new",
     narrow: false,
-    tab: "intake", planRev: 0, savedAt: 0, undoAt: 0, menu: false, exporting: false, photoRev: 0
+    tab: "intake", planRev: 0, savedAt: 0, undoAt: 0, menu: false, exporting: false, photoRev: 0,
+    delKey: "", deleting: false, delErr: "", flash: ""
   };
 
   componentDidMount() {
@@ -1008,6 +1026,10 @@ class Component extends DCLogic {
 
   onKey = (e) => {
     if (e.defaultPrevented) return;
+    if (this.state.delKey) {
+      if (e.key === "Escape") { e.preventDefault(); this.cancelDelete(); }
+      return;
+    }
     const tag = (e.target && e.target.tagName) || "";
     const typing = tag === "INPUT" || tag === "TEXTAREA";
     if (e.key === "/" && !typing) { e.preventDefault(); if (this.search) this.search.focus(); return; }
@@ -2313,6 +2335,91 @@ class Component extends DCLogic {
     return lines.join("\n");
   }
 
+  /* ---------------- deleting a client ---------------- */
+  askDelete = () => {
+    const c = this.current();
+    if (!c || c._demo || this.state.demo) return;
+    this.setState({ delKey: c._key, delErr: "", deleting: false }, () => {
+      /* Cancel takes the focus, so a stray Enter never deletes anyone */
+      setTimeout(() => { if (this.delCancel) this.delCancel.focus(); }, 30);
+    });
+  };
+
+  cancelDelete = () => {
+    if (this.state.deleting) return;
+    this.setState({ delKey: "", delErr: "" });
+  };
+
+  delBackdrop = (e) => { if (e && e.target === e.currentTarget) this.cancelDelete(); };
+
+  delCancelRef = (el) => { this.delCancel = el; };
+
+  confirmDelete = () => {
+    const st = this.state;
+    const c = st.clients.find((x) => x._key === st.delKey);
+    if (!c || st.deleting) return;
+    if (!c.submissionId) {
+      this.setState({ delErr: "This client has no id, so delete their row in the Google Sheet itself." });
+      return;
+    }
+    this.setState({ deleting: true, delErr: "" });
+    const q = "&action=delete&id=" + encodeURIComponent(c.submissionId);
+
+    const finish = (j) => {
+      /* Only a reply that says deleted counts. An Apps Script deployed before
+         this existed ignores action=delete and answers with the client list —
+         ok:true, nothing deleted — so ok alone would make a client vanish
+         from the screen while staying in the sheet. */
+      if (j && j.ok && j.deleted) { this.removeLocal(c); return; }
+      const why = j && j.ok && j.clients
+        ? "Your Apps Script is out of date and cannot delete yet. Paste the new code and deploy a new version, then try again."
+        : (j && j.error) || "Could not reach the script. Nothing was deleted. Try again.";
+      this.setState({ deleting: false, delErr: why });
+    };
+
+    const viaJsonp = () => {
+      const cb = "formaDel" + Date.now().toString(36);
+      const sc = document.createElement("script");
+      const kill = () => { delete window[cb]; if (sc.parentNode) sc.parentNode.removeChild(sc); clearTimeout(t); };
+      const t = setTimeout(() => { kill(); finish(null); }, 30000);
+      window[cb] = (data) => { kill(); finish(data); };
+      sc.async = true;
+      sc.src = this.srcFor(st.code, cb) + q;
+      sc.onerror = () => { kill(); finish(null); };
+      document.head.appendChild(sc);
+    };
+
+    if (typeof fetch !== "function") { viaJsonp(); return; }
+    fetch(this.srcFor(st.code, "") + q, { credentials: "omit", cache: "no-store" })
+      .then((r) => r.text())
+      .then((txt) => { let j = null; try { j = JSON.parse(txt); } catch (e) {} if (j) finish(j); else viaJsonp(); })
+      .catch(viaJsonp);
+  };
+
+  /* the sheet has let go of them: now the screen, the cache and their plans */
+  removeLocal(c) {
+    const view = this.filtered();
+    const at = view.findIndex((x) => x._key === c._key);
+    const next = view[at + 1] || view[at - 1] || null;
+    const list = this.state.clients.filter((x) => x._key !== c._key);
+    if (this.plans && this.plans[c._key]) {
+      delete this.plans[c._key];
+      try { localStorage.setItem(PLANS_KEY, JSON.stringify(this.plans)); } catch (e) {}
+    }
+    this.writeCache(list.map((x) => {
+      const o = {};
+      for (const k in x) if (k !== "_key" && k !== "_blob" && k !== "_ts") o[k] = x[k];
+      return o;
+    }));
+    const name = c.fullName || "Client";
+    this.setState({
+      clients: list, delKey: "", deleting: false, delErr: "",
+      selKey: next ? next._key : "", tab: "intake", flash: name + " deleted"
+    });
+    clearTimeout(this.flashTimer);
+    this.flashTimer = setTimeout(() => this.setState({ flash: "" }), 4000);
+  }
+
   copyFile = () => {
     const c = this.current();
     if (!c) return;
@@ -2665,16 +2772,20 @@ class Component extends DCLogic {
     const rowOn = Object.assign({}, rowBase, { borderInlineStart: "3px solid " + LIME, background: "#191920" });
     const badgeOn = { font: "700 9px/1 'DM Sans', sans-serif", letterSpacing: ".14em", textTransform: "uppercase", color: "#0B0B0E", background: LIME, borderRadius: "999px", padding: "4px 7px" };
     const badgeOff = { display: "none" };
+    /* a file still in the Apps Script inbox: safe, and moved into the sheet on
+       the next send or refresh */
+    const badgeWait = Object.assign({}, badgeOn, { background: "transparent", color: LIME, boxShadow: "inset 0 0 0 1px " + LIME });
 
     const rows = shown.map((x) => {
       const on = x._key === st.selKey;
       const isNew = !st.demo && x._ts > this.seen;
+      const waiting = x._parked === "1";
       return {
         name: (x.fullName || "Unnamed") + (x._demo ? "  · demo" : ""),
         goal: x.goal || "—",
         meta: [x.city, x.weight ? x.weight + " kg" : "", this.when(x.submittedAt)].filter(Boolean).join(" · "),
-        badge: isNew ? "new" : "",
-        badgeStyle: isNew ? badgeOn : badgeOff,
+        badge: waiting ? "waiting" : isNew ? "new" : "",
+        badgeStyle: waiting ? badgeWait : isNew ? badgeOn : badgeOff,
         onClick: () => this.setState({ selKey: x._key, copied: false, tab: "intake" }, () => {
           if (this.state.narrow) window.scrollTo(0, 0);
         }),
@@ -2701,8 +2812,8 @@ class Component extends DCLogic {
       queryInit: st.query, codeDraft: st.codeDraft, error: st.error,
       countText: String(list.length),
       countLabel: st.query ? "matches" : "clients",
-      statusText: st.loading ? "Refreshing…" : (st.error && st.connected) ? st.error : st.demo ? "Demo data — not connected" : st.cached ? "Saved copy — refreshing" : st.connected ? "Live · Google Sheet" : "",
-      statusStyle: { font: "500 13px/1 'DM Sans', sans-serif", color: st.loading ? LIME : (st.error && st.connected) ? "#FF8A5B" : "#6E6E7A", maxWidth: "44ch", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+      statusText: st.flash ? st.flash : st.loading ? "Refreshing…" : (st.error && st.connected) ? st.error : st.demo ? "Demo data — not connected" : st.cached ? "Saved copy — refreshing" : st.connected ? "Live · Google Sheet" : "",
+      statusStyle: { font: "500 13px/1 'DM Sans', sans-serif", color: (st.flash || st.loading) ? LIME : (st.error && st.connected) ? "#FF8A5B" : "#6E6E7A", maxWidth: "44ch", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
       refreshLabel: st.loading ? "…" : "Refresh",
       connectLabel: st.loading ? "Connecting…" : "Connect",
       copyLabel: st.copied ? "Copied ✓" : "Copy file",
@@ -2742,6 +2853,35 @@ class Component extends DCLogic {
       searchStyle: Object.assign({}, inStyle, { padding: "12px 14px", borderRadius: "10px" }),
       ghostBtn: ghostBtn,
       waBtn: sel.waLink ? ghostBtn : Object.assign({}, ghostBtn, { display: "none" }),
+      askDelete: this.askDelete, cancelDelete: this.cancelDelete, confirmDelete: this.confirmDelete,
+      delBackdrop: this.delBackdrop, delCancelRef: this.delCancelRef,
+      delBtn: (st.demo || (c && c._demo)) ? { display: "none" }
+        : Object.assign({}, ghostBtn, { color: "#FF8A5B", border: "1px solid rgba(255,138,91,.35)" }),
+      delOverlay: st.delKey
+        ? { position: "fixed", inset: 0, zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center",
+            padding: "20px", background: "rgba(5,5,8,.72)", backdropFilter: "blur(6px)", WebkitBackdropFilter: "blur(6px)" }
+        : { display: "none" },
+      delCard: { width: "100%", maxWidth: "440px", background: "#15151A", border: "1px solid rgba(255,138,91,.28)", borderRadius: "22px",
+        padding: "28px 26px 24px", boxShadow: "0 30px 80px rgba(0,0,0,.6)", textAlign: "center" },
+      delMark: { width: "52px", height: "52px", margin: "0 auto 16px", borderRadius: "999px", display: "flex", alignItems: "center",
+        justifyContent: "center", background: "rgba(255,138,91,.12)", color: "#FF8A5B", font: "400 28px/1 Anton, Impact, sans-serif" },
+      delTitle: { font: "400 26px/1.1 Anton, Impact, sans-serif", letterSpacing: ".03em", textTransform: "uppercase", color: INK, margin: "0 0 10px" },
+      delName: { font: "700 17px/1.4 'DM Sans', 'Cairo', sans-serif", color: INK, margin: "0 0 12px", overflowWrap: "anywhere" },
+      delText: { font: "400 14px/1.6 'DM Sans', sans-serif", color: "#8A8A96", margin: "0 0 18px" },
+      delErrStyle: st.delErr
+        ? { font: "500 13px/1.5 'DM Sans', sans-serif", color: "#FF8A5B", background: "rgba(255,138,91,.08)", border: "1px solid rgba(255,138,91,.25)",
+            borderRadius: "12px", padding: "10px 12px", margin: "0 0 16px", textAlign: "start" }
+        : { display: "none" },
+      delRow: { display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" },
+      delCancelBtn: Object.assign({}, ghostBtn, { flex: "1 1 140px", minHeight: "46px" }),
+      delGo: { flex: "1 1 140px", minHeight: "46px", borderRadius: "999px", border: "none", cursor: st.deleting ? "wait" : "pointer",
+        background: "#FF6B4A", color: "#0B0B0E", font: "700 14px/1 'DM Sans', sans-serif", opacity: st.deleting ? .7 : 1 },
+      delGoLabel: st.deleting ? "Deleting…" : "Delete client",
+      delWho: (() => {
+        const d = st.delKey && st.clients.find((x) => x._key === st.delKey);
+        return d ? [d.fullName || "Unnamed", d.phone].filter(Boolean).join(" · ") : "";
+      })(),
+      delErr: st.delErr,
       sortBtn: { border: "1px solid " + LINE, background: "transparent", color: "#8A8A96", font: "600 11px/1 'DM Sans', sans-serif", letterSpacing: ".1em", textTransform: "uppercase", borderRadius: "999px", padding: "0 14px", minHeight: "34px", cursor: "pointer" },
       primaryBtn: { width: "100%", padding: "18px 24px", border: "none", borderRadius: "999px", background: LIME, color: "#0B0B0E", font: "700 16px/1 'DM Sans', sans-serif", cursor: "pointer" },
       sendBtn: { display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 18px", minHeight: "40px", borderRadius: "999px", border: "none", background: LIME, color: "#0B0B0E", font: "700 13px/1 'DM Sans', sans-serif", cursor: "pointer", whiteSpace: "nowrap" }
