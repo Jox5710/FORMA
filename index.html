@@ -718,10 +718,11 @@ const T2 = {
     vFix: function (n) { return n === 1 ? "1 answer needs fixing — it is highlighted below." : n + " answers need fixing — they are highlighted below."; },
     errOffline: "You are offline. Your answers are saved on this device and will be sent automatically once you are back online.",
     errServer: "The coach's sheet did not accept this. Try again in a moment.",
+    errBusy: "The coach's system is busy right now. Your answers are saved on this device and will keep sending by themselves while this page is open. You can also tap Send again in a minute.",
     errPhoto: "This browser could not read that image. Try a JPEG or PNG, or send the photo on WhatsApp instead.",
     hintSaving: "Saved on this device as you type.",
     hintSending: "Sending — do not close this page.",
-    hintQueued: "Waiting for a connection…",
+    hintQueued: "Waiting to send again…",
     upPhoto: function (n, of) { return "Uploading photo " + n + " of " + of + "…"; },
     upFailed: function (n) { return n === 1
       ? "One photo could not be stored. Your answers arrived — send that photo to Coach Mahmoud on WhatsApp."
@@ -744,10 +745,11 @@ const T2 = {
     vFix: function (n) { return n === 1 ? "إجابة واحدة تحتاج تصحيح — موضحة بالأسفل." : n + " إجابات تحتاج تصحيح — موضحة بالأسفل."; },
     errOffline: "لا يوجد اتصال بالإنترنت. إجاباتك محفوظة على هذا الجهاز وسيتم إرسالها تلقائياً بمجرد عودة الاتصال.",
     errServer: "لم يقبل النظام هذه البيانات. حاول مرة أخرى بعد قليل.",
+    errBusy: "نظام الكوتش مشغول الآن. إجاباتك محفوظة على هذا الجهاز وسيُعاد إرسالها تلقائياً ما دامت الصفحة مفتوحة، أو اضغط إرسال مرة أخرى بعد دقيقة.",
     errPhoto: "لم يستطع المتصفح قراءة هذه الصورة. جرّب صيغة JPEG أو PNG، أو أرسلها على واتساب.",
     hintSaving: "يُحفظ على هذا الجهاز أثناء الكتابة.",
     hintSending: "جاري الإرسال — لا تغلق الصفحة.",
-    hintQueued: "في انتظار الاتصال…",
+    hintQueued: "في انتظار إعادة الإرسال…",
     upPhoto: function (n, of) { return "جاري رفع الصورة " + n + " من " + of + "…"; },
     upFailed: function (n) { return n === 1
       ? "لم يتم حفظ صورة واحدة. إجاباتك وصلت — أرسل الصورة للكابتن محمود على واتساب."
@@ -926,6 +928,7 @@ class Component extends DCLogic {
     window.removeEventListener("online", this.onOnline);
     clearInterval(this.tick);
     clearTimeout(this.watchdog);
+    clearTimeout(this.retryT);
   }
 
   formRef = (el) => {
@@ -1182,50 +1185,77 @@ class Component extends DCLogic {
       else this.setState({ sending: false, err: msg || t.errSend });
     };
 
-    let ctrl = null;
-    try { ctrl = "AbortController" in window ? new AbortController() : null; } catch (er) {}
-
-    /* the request is on the wire; if we hear nothing back in time we assume the
-       sheet got it rather than trapping the client on a spinner */
-    this.watchdog = setTimeout(() => {
-      if (ctrl) { try { ctrl.abort(); } catch (er) {} }
-      settle(true);
-    }, 20000);
-
+    /* Google sometimes refuses a request for a moment, and more often when two
+       clients send together: "You do not have permission to access the requested
+       document" for a sheet the script owns. That used to end the client's
+       attempt on the spot with the raw exception. It is now sent again, with a
+       growing pause; the submissionId means the sheet can never get it twice. */
+    const WAITS = [0, 2500, 6000, 12000];
     const body = JSON.stringify(data);
-    const opts = {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: body,
-      redirect: "follow",
-      cache: "no-store"
-    };
-    if (ctrl) opts.signal = ctrl.signal;
-    if (body.length < 60000) opts.keepalive = true;
 
-    fetch(API_URL, opts)
-      .then((r) => {
-        const status = r.status;
-        return r.text().catch(() => "").then((txt) => ({ status: status, txt: txt }));
-      })
-      .then((r) => {
-        if (r.status >= 400) { settle(false, t.errServer); return; }
-        let j = null;
-        try { j = JSON.parse(r.txt); } catch (er) {}
-        if (j && j.ok === false) { settle(false, j.error || t.errServer); return; }
+    const attempt = (n) => {
+      if (settled) return;
+      let ctrl = null;
+      try { ctrl = "AbortController" in window ? new AbortController() : null; } catch (er) {}
+
+      /* the request is on the wire; if we hear nothing back in time we assume the
+         sheet got it rather than trapping the client on a spinner */
+      clearTimeout(this.watchdog);
+      this.watchdog = setTimeout(() => {
+        if (ctrl) { try { ctrl.abort(); } catch (er) {} }
         settle(true);
-      })
-      .catch(() => {
-        /* opaque redirect / blocked response read: the POST still reached
-           Apps Script. Only treat it as a failure if the device is offline. */
-        if (navigator.onLine === false) {
+      }, 20000);
+
+      const opts = {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: body,
+        redirect: "follow",
+        cache: "no-store"
+      };
+      if (ctrl) opts.signal = ctrl.signal;
+      if (body.length < 60000) opts.keepalive = true;
+
+      fetch(API_URL, opts)
+        .then((r) => {
+          const status = r.status;
+          return r.text().catch(() => "").then((txt) => ({ status: status, txt: txt }));
+        })
+        .then((r) => {
+          if (settled) return;
+          let j = null;
+          try { j = JSON.parse(r.txt); } catch (er) {}
+          if (r.status < 400 && !(j && j.ok === false)) { settle(true); return; }
+
+          const why = (j && j.error) || ("HTTP " + r.status);
+          if (window.console) console.warn("FORMA: send attempt " + (n + 1) + " refused: " + why);
+          /* a setup mistake will not fix itself by waiting: say it as it is */
+          if (j && /SHEET_ID/.test(why)) { settle(false, why); return; }
+          if (n + 1 < WAITS.length) {
+            clearTimeout(this.watchdog);
+            setTimeout(() => attempt(n + 1), WAITS[n + 1]);
+            return;
+          }
+          /* out of tries: keep the answers and keep trying from this device */
           this.queue(data);
           this.setState({ queued: true });
-          settle(false, t.errOffline);
-          return;
-        }
-        settle(true);
-      });
+          this.retryLater(30000);
+          settle(false, t.errBusy);
+        })
+        .catch(() => {
+          if (settled) return;
+          /* opaque redirect / blocked response read: the POST still reached
+             Apps Script. Only treat it as a failure if the device is offline. */
+          if (navigator.onLine === false) {
+            this.queue(data);
+            this.setState({ queued: true });
+            settle(false, t.errOffline);
+            return;
+          }
+          settle(true);
+        });
+    };
+    attempt(0);
   }
 
   /* ---------- photo slots ---------- */
@@ -1344,17 +1374,45 @@ class Component extends DCLogic {
     } catch (e) {}
   }
 
+  retryLater(ms) {
+    clearTimeout(this.retryT);
+    this.retryT = setTimeout(() => this.flushOutbox(), ms);
+  }
+
+  /* Sends whatever is waiting on this device. An answer that is refused again
+     stays in the outbox and is tried again a minute later — it used to be
+     dropped from the outbox the moment it was sent, whatever came back. */
   flushOutbox() {
-    if (!API_URL || navigator.onLine === false) return;
+    if (!API_URL || navigator.onLine === false || this.flushing) return;
     let q = [];
     try { q = JSON.parse(localStorage.getItem("forma:outbox") || "[]"); } catch (e) { return; }
     if (!q.length) return;
-    try { localStorage.removeItem("forma:outbox"); } catch (e) {}
-    q.forEach((data) => {
+    this.flushing = true;
+    Promise.all(q.map((data) => {
       const body = JSON.stringify(data);
-      const opts = { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: body, cache: "no-store" };
+      const opts = { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: body, redirect: "follow", cache: "no-store" };
       if (body.length < 60000) opts.keepalive = true;
-      try { fetch(API_URL, opts).catch(() => {}); } catch (e) {}
+      return fetch(API_URL, opts)
+        .then((r) => r.text().catch(() => "").then((txt) => {
+          let j = null;
+          try { j = JSON.parse(txt); } catch (e) {}
+          return r.status < 400 && !(j && j.ok === false);
+        }), () => navigator.onLine !== false)      /* unreadable but online: it arrived */
+        .then((ok) => ({ id: data.submissionId, ok: ok }));
+    })).then((res) => {
+      this.flushing = false;
+      const sent = res.filter((x) => x.ok).map((x) => x.id);
+      let left = [];
+      try {
+        /* re-read: something may have been queued while these were in flight */
+        left = JSON.parse(localStorage.getItem("forma:outbox") || "[]").filter((d) => d && sent.indexOf(d.submissionId) === -1);
+        if (left.length) localStorage.setItem("forma:outbox", JSON.stringify(left));
+        else localStorage.removeItem("forma:outbox");
+      } catch (e) {}
+      /* the file on screen got through on a later try: finish it properly,
+         which also sends its photos */
+      if (!this.state.sent && sent.indexOf(this.sid) > -1) this.done();
+      if (left.length) this.retryLater(60000);
     });
   }
 
